@@ -11,6 +11,7 @@ import (
 	"os"
 
 	"path/filepath"
+	"regexp"
 
 	"net/http"
 	"strings"
@@ -2182,4 +2183,196 @@ func (a *App) CreateM3U8File(m3u8Name string, outputDir string, filePaths []stri
 	}
 
 	return nil
+}
+
+// === SoundCloud bindings ===
+
+type SoundCloudResolveResponse struct {
+	Kind     string              `json:"kind"`
+	Track    *backend.SCTrack    `json:"track,omitempty"`
+	Playlist *backend.SCPlaylist `json:"playlist,omitempty"`
+}
+
+func (a *App) ResolveSoundCloud(scURL string) (SoundCloudResolveResponse, error) {
+	client := backend.NewSoundCloudClient()
+	res, err := client.Resolve(scURL)
+	if err != nil {
+		return SoundCloudResolveResponse{}, err
+	}
+	return SoundCloudResolveResponse{
+		Kind:     res.Kind,
+		Track:    res.Track,
+		Playlist: res.Playlist,
+	}, nil
+}
+
+type SoundCloudDownloadRequest struct {
+	URL       string `json:"url"`
+	TrackID   string `json:"track_id"`
+	OutputDir string `json:"output_dir"`
+}
+
+type SoundCloudDownloadResponse struct {
+	Success bool   `json:"success"`
+	File    string `json:"file,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+func (a *App) DownloadSoundCloudTrack(req SoundCloudDownloadRequest) SoundCloudDownloadResponse {
+	if strings.TrimSpace(req.URL) == "" {
+		return SoundCloudDownloadResponse{Error: "URL is required"}
+	}
+	outputDir := req.OutputDir
+	if outputDir == "" {
+		outputDir = backend.GetDefaultMusicPath()
+	}
+
+	client := backend.NewSoundCloudClient()
+	res, err := client.Resolve(req.URL)
+	if err != nil {
+		runtime.EventsEmit(a.ctx, "sc:track-done", map[string]any{"track_id": req.TrackID, "error": err.Error()})
+		return SoundCloudDownloadResponse{Error: err.Error()}
+	}
+	if res.Track == nil {
+		msg := "URL did not resolve to a track"
+		runtime.EventsEmit(a.ctx, "sc:track-done", map[string]any{"track_id": req.TrackID, "error": msg})
+		return SoundCloudDownloadResponse{Error: msg}
+	}
+
+	progressCB := func(downloaded, total int64) {
+		var percent float64
+		if total > 0 {
+			percent = float64(downloaded) / float64(total) * 100
+		}
+		runtime.EventsEmit(a.ctx, "sc:progress", map[string]any{
+			"track_id":   req.TrackID,
+			"downloaded": downloaded,
+			"total":      total,
+			"percent":    percent,
+		})
+	}
+
+	runtime.EventsEmit(a.ctx, "sc:status", map[string]any{"track_id": req.TrackID, "message": "downloading"})
+
+	path, err := client.DownloadTrack(res.Track, outputDir, progressCB)
+	if err != nil {
+		runtime.EventsEmit(a.ctx, "sc:track-done", map[string]any{"track_id": req.TrackID, "error": err.Error()})
+		return SoundCloudDownloadResponse{Error: err.Error()}
+	}
+	runtime.EventsEmit(a.ctx, "sc:track-done", map[string]any{"track_id": req.TrackID, "path": path})
+	return SoundCloudDownloadResponse{Success: true, File: path}
+}
+
+type SoundCloudPlaylistDownloadRequest struct {
+	URL          string `json:"url"`
+	OutputDir    string `json:"output_dir"`
+	UseSubfolder bool   `json:"use_subfolder"`
+}
+
+type SoundCloudPlaylistDownloadResponse struct {
+	Success    bool     `json:"success"`
+	OutputDir  string   `json:"output_dir"`
+	Downloaded int      `json:"downloaded"`
+	Failed     int      `json:"failed"`
+	Files      []string `json:"files,omitempty"`
+	Error      string   `json:"error,omitempty"`
+}
+
+func (a *App) DownloadSoundCloudPlaylist(req SoundCloudPlaylistDownloadRequest) SoundCloudPlaylistDownloadResponse {
+	if strings.TrimSpace(req.URL) == "" {
+		return SoundCloudPlaylistDownloadResponse{Error: "URL is required"}
+	}
+	outputDir := req.OutputDir
+	if outputDir == "" {
+		outputDir = backend.GetDefaultMusicPath()
+	}
+
+	client := backend.NewSoundCloudClient()
+	res, err := client.Resolve(req.URL)
+	if err != nil {
+		return SoundCloudPlaylistDownloadResponse{Error: err.Error()}
+	}
+	if res.Playlist == nil {
+		return SoundCloudPlaylistDownloadResponse{Error: "URL did not resolve to a playlist"}
+	}
+
+	if req.UseSubfolder {
+		folder := sanitizePathSegment(fmt.Sprintf("%s - %s", firstNonEmptyApp(res.Playlist.Creator, "Unknown"), firstNonEmptyApp(res.Playlist.Title, "Playlist")))
+		outputDir = filepath.Join(outputDir, folder)
+	}
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		return SoundCloudPlaylistDownloadResponse{Error: err.Error()}
+	}
+
+	resp := SoundCloudPlaylistDownloadResponse{OutputDir: outputDir}
+	totalTracks := len(res.Playlist.Tracks)
+
+	for i := range res.Playlist.Tracks {
+		track := &res.Playlist.Tracks[i]
+		trackID := fmt.Sprintf("%d", track.ID)
+		runtime.EventsEmit(a.ctx, "sc:playlist-track-start", map[string]any{
+			"index":       i,
+			"total":       totalTracks,
+			"track_id":    trackID,
+			"title":       track.Title,
+			"artist":      track.Artist,
+			"artwork_url": track.ArtworkURL,
+		})
+
+		progressCB := func(downloaded, total int64) {
+			var percent float64
+			if total > 0 {
+				percent = float64(downloaded) / float64(total) * 100
+			}
+			runtime.EventsEmit(a.ctx, "sc:progress", map[string]any{
+				"track_id":   trackID,
+				"downloaded": downloaded,
+				"total":      total,
+				"percent":    percent,
+			})
+		}
+
+		path, err := client.DownloadTrack(track, outputDir, progressCB)
+		if err != nil {
+			resp.Failed++
+			runtime.EventsEmit(a.ctx, "sc:track-done", map[string]any{"track_id": trackID, "error": err.Error()})
+			continue
+		}
+		resp.Downloaded++
+		resp.Files = append(resp.Files, path)
+		runtime.EventsEmit(a.ctx, "sc:track-done", map[string]any{"track_id": trackID, "path": path})
+	}
+
+	resp.Success = resp.Failed == 0 && resp.Downloaded > 0
+	runtime.EventsEmit(a.ctx, "sc:playlist-done", map[string]any{
+		"output_dir": outputDir,
+		"downloaded": resp.Downloaded,
+		"failed":     resp.Failed,
+		"total":      totalTracks,
+	})
+	return resp
+}
+
+func firstNonEmptyApp(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+var unsafePathRe = regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]`)
+
+func sanitizePathSegment(name string) string {
+	cleaned := unsafePathRe.ReplaceAllString(name, "_")
+	cleaned = strings.TrimSpace(cleaned)
+	cleaned = strings.Trim(cleaned, ".")
+	if cleaned == "" {
+		return "Untitled"
+	}
+	if len(cleaned) > 128 {
+		cleaned = cleaned[:128]
+	}
+	return cleaned
 }

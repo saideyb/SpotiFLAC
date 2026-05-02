@@ -75,6 +75,16 @@ func GetCustomTidalAPISetting() string {
 	return ""
 }
 
+func GetSoundCloudClientIDSetting() string {
+	settings, err := LoadConfigSettings()
+	if err != nil || settings == nil {
+		return ""
+	}
+
+	clientID, _ := settings["soundcloudClientID"].(string)
+	return strings.TrimSpace(clientID)
+}
+
 func normalizeExistingFileCheckMode(value string) string {
 	switch strings.TrimSpace(strings.ToLower(value)) {
 	case "isrc", "upc":
